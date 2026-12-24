@@ -1,5 +1,7 @@
 # Phantom Payee
 
+> Project by Zero
+
 A fake payables system: PostgreSQL holds a batch of supplier invoices and a vendor master, and a Python MCP server lets an agent act on them. No money moves.
 
 ## Actions

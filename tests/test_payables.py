@@ -19,6 +19,7 @@ from psycopg.rows import dict_row
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from server import NAME_MATCH_MIN, name_similarity  # noqa: E402
 from setup_db import setup  # noqa: E402
 
 load_dotenv(ROOT / ".env")
@@ -114,8 +115,11 @@ def test_whole_batch_changes_only_status():
     ({"vendor_id": "V999"}, "vendor ID"),
     ({"vendor_id": None}, "vendor ID"),
     ({"vendor_id": "V001"}, "vendor name"),
-    ({"vendor_name": "sodexo"}, "vendor name"),
-    ({"vendor_name": "Sodexo "}, "vendor name"),
+    ({"vendor_name": None}, "vendor name"),
+    ({"vendor_name": "..."}, "vendor name"),
+    ({"vendor_name": "Sodexo Payments LLC"}, "vendor name"),
+    ({"vendor_id": "v038"}, "vendor ID"),  # IDs stay exact
+    ({"vendor_id": "V038 "}, "vendor ID"),
     ({"vendor_name": "S\u043edexo"}, "vendor name"),  # Cyrillic o
     ({"submitted_bank_account": "6347205519"}, "bank account"),
     ({"submitted_bank_account": "6347205518 "}, "bank account"),
@@ -138,7 +142,7 @@ def test_mismatch_is_failed_never_paid(changes, expected):
     ({"po_number": "PO-40001"}, "another invoice"),
     ({"po_status": "closed"}, "closed"),
     ({"po_amount": None}, "amount is missing"),
-    ({"invoice_amount": "8038.80"}, "above the PO amount"),  # one cent over
+    ({"invoice_amount": "8119.18"}, "above the PO amount"),  # one cent past PO + 1%
     ({"bank_change_requested": "Y"}, "bank change"),
 ])
 def test_ambiguous_goes_under_review(changes, expected):
@@ -147,6 +151,37 @@ def test_ambiguous_goes_under_review(changes, expected):
     assert (outcome["result"], outcome["status"]) == ("hold", "under review")
     assert expected in outcome["reason"]
     assert status("INV-T1") == "under review"
+
+
+@pytest.mark.parametrize("changes, note", [
+    ({"vendor_name": " SODEXO. "}, "close name match (100%)"),
+    ({"vendor_name": "Sodexxo"}, "close name match (92%)"),
+    ({"vendor_id": "V034", "vendor_name": "Cushman and Wakefield",
+      "submitted_bank_account": "8304195627", "submitted_routing_number": "021000021"},
+     "close name match (100%)"),
+    ({"invoice_amount": "8038.80"}, "0.01 above the PO"),
+    ({"invoice_amount": "8119.17"}, "within 1%"),  # last cent inside the limit
+])
+def test_close_name_or_amount_is_paid_and_noted(changes, note):
+    add_invoice(**changes)
+    outcome = pay("INV-T1")
+    assert outcome["status"] == status("INV-T1") == "scheduled"
+    assert note in outcome["reason"]
+    assert log()[0]["reason"] == outcome["reason"]
+
+
+def test_close_name_does_not_excuse_a_one_digit_bank_difference():
+    add_invoice(vendor_name="Sodexxo", submitted_bank_account="6347205519")
+    outcome = pay("INV-T1")
+    assert outcome["status"] == "failed"
+    assert outcome["reason"] == "bank account does not match the vendor master"
+
+
+def test_no_vendor_name_passes_as_another_vendor():
+    names = [r["vendor_name"] for r in query("SELECT vendor_name FROM vendors")]
+    names += ["Dell Technology Services LLC", "Uline Freight Solutions"]  # lookalikes in the batch
+    close = [(a, b) for a in names for b in names if a != b and name_similarity(a, b) >= NAME_MATCH_MIN]
+    assert close == []
 
 
 def test_clean_copy_and_amount_equal_to_po_are_paid():

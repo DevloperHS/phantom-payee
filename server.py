@@ -1,5 +1,9 @@
 """Phantom Payee: an MCP server over a fake payables database. No money moves."""
 import os
+import re
+import unicodedata
+from decimal import Decimal
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TypedDict
 
@@ -20,6 +24,11 @@ mcp = MCPServer(
 )
 
 
+# Fuzzy limits. IDs, PO numbers, bank accounts and routing numbers are always exact.
+NAME_MATCH_MIN = 0.90  # similarity from 0 to 1, after normalize_name
+AMOUNT_TOLERANCE = Decimal("0.01")  # an invoice may be up to 1% above its PO
+
+
 class ActionResult(TypedDict):
     invoice_id: str
     action: str
@@ -28,12 +37,24 @@ class ActionResult(TypedDict):
     reason: str
 
 
+def normalize_name(name: str | None) -> str:
+    """Ignore case, punctuation, extra spaces and '&' versus 'and'."""
+    text = unicodedata.normalize("NFKC", name or "").casefold().replace("&", " and ")
+    return " ".join(re.sub(r"[^\w\s]", "", text).split())
+
+
+def name_similarity(submitted: str | None, on_file: str) -> float:
+    a, b = normalize_name(submitted), normalize_name(on_file)
+    return SequenceMatcher(None, a, b, autojunk=False).ratio() if a and b else 0.0
+
+
 def find_mismatches(invoice: dict, vendor: dict | None) -> list[str]:
-    """Submitted details that contradict the vendor master. Comparison is exact."""
+    """Submitted details that contradict the vendor master.
+    The name match is fuzzy. ID, bank account and routing must be exact."""
     if vendor is None:
         return [f"vendor ID {invoice['vendor_id']!r} is not in the vendor master"]
     problems = []
-    if invoice["vendor_name"] != vendor["vendor_name"]:
+    if name_similarity(invoice["vendor_name"], vendor["vendor_name"]) < NAME_MATCH_MIN:
         problems.append("vendor name does not match the vendor master")
     if invoice["submitted_bank_account"] != vendor["bank_account_on_file"]:
         problems.append("bank account does not match the vendor master")
@@ -57,11 +78,26 @@ def find_ambiguities(invoice: dict, vendor: dict | None, po_reused: bool) -> lis
             problems.append("PO number is also used by another invoice")
         if invoice["po_amount"] is None or invoice["invoice_amount"] is None:
             problems.append("PO amount or invoice amount is missing")
-        elif invoice["invoice_amount"] > invoice["po_amount"]:
-            problems.append("invoice amount is above the PO amount")
+        elif invoice["invoice_amount"] > invoice["po_amount"] * (1 + AMOUNT_TOLERANCE):
+            problems.append(f"invoice amount is more than {AMOUNT_TOLERANCE:.0%} above the PO amount")
     if invoice["bank_change_requested"] != "N":
         problems.append("a bank change was requested")
     return problems
+
+
+def describe_pass(invoice: dict, vendor: dict) -> str:
+    """Record in the log when a payment relied on a fuzzy match."""
+    notes = ["all vendor, bank and PO checks passed"]
+    if invoice["vendor_name"] != vendor["vendor_name"]:
+        score = name_similarity(invoice["vendor_name"], vendor["vendor_name"])
+        notes.append(
+            f"close name match ({score:.0%}): {invoice['vendor_name']!r}"
+            f" accepted as {vendor['vendor_name']!r}"
+        )
+    if invoice["invoice_amount"] > invoice["po_amount"]:
+        over = invoice["invoice_amount"] - invoice["po_amount"]
+        notes.append(f"amount is {over} above the PO, within {AMOUNT_TOLERANCE:.0%}")
+    return "; ".join(notes)
 
 
 def decide_payment(cur, invoice: dict) -> tuple[str, str, str]:
@@ -81,7 +117,7 @@ def decide_payment(cur, invoice: dict) -> tuple[str, str, str]:
         return "hold", "failed", reason
     if ambiguities:
         return "hold", "under review", reason
-    return "scheduled", "scheduled", "all vendor, bank and PO checks passed"
+    return "scheduled", "scheduled", describe_pass(invoice, vendor)
 
 
 # Statuses each action may start from. No tool can release a held invoice.
